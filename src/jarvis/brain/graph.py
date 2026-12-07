@@ -3,6 +3,7 @@ import asyncio
 import json
 import uuid
 
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 
 from jarvis.brain.state import TaskState
@@ -22,8 +23,10 @@ requested actions are done, give a short answer. Do not print textual tool calls
 
 
 class TaskAgent:
-    def __init__(self, adapter: ModelAdapter, registry: ToolRegistry, settings: Settings, checkpointer: None):
-        self.adapter, self.registry, self.settings,checkpointer = adapter, registry, settings, checkpointer
+    def __init__(self, adapter: ModelAdapter, registry: ToolRegistry, settings: Settings,
+                 checkpointer: BaseCheckpointSaver | None = None):
+        self.adapter, self.registry, self.settings = adapter, registry, settings
+        self.checkpointer = checkpointer
 
     async def run(self, request: TaskRequest, grant: Grant,
                   cancel: asyncio.Event | None = None, task_id: str | None = None,
@@ -132,11 +135,26 @@ class TaskAgent:
         builder.add_edge(START, "model")
         builder.add_conditional_edges("model", lambda s: END if s["terminal"] else "execute")
         builder.add_conditional_edges("execute", lambda s: END if s["terminal"] else "model")
-        graph = builder.compile(self.checkpointer)
-     
+        graph = builder.compile(checkpointer=self.checkpointer)
+
         async def drive():
             nonlocal latest
-            async for state in graph.astream(initial, stream_mode="values", config={"recursion_limit": 40}):
+            config = {"recursion_limit": 40}
+            graph_input: TaskState | None = initial
+            if self.checkpointer is not None:
+                config["configurable"] = {"thread_id": initial["task_id"]}
+                snapshot = await graph.aget_state(config)
+                if snapshot.created_at is not None:
+                    latest.update(snapshot.values)
+                    publish(latest["events"])
+                    if not snapshot.next:
+                        return
+                    graph_input = None
+
+            async for state in graph.astream(
+                graph_input, config=config, stream_mode="values",
+                durability="sync" if self.checkpointer is not None else None,
+            ):
                 latest = state
                 publish(state["events"])
 

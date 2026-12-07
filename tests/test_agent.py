@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import pytest
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from jarvis.brain.graph import TaskAgent
 from jarvis.config import Settings
@@ -44,6 +45,52 @@ async def test_multi_step_observations_and_truthful_summary():
     assert adapter.messages[1][-1]["tool_call_id"] == "1"
     assert "feature/phase1-demo" in result.summary and "SYNTHETIC" in result.summary
     assert result.model_turns == 4
+
+
+async def test_sqlite_checkpoint_resumes_after_completed_tool(tmp_path):
+    waiting_for_final_reply = asyncio.Event()
+
+    class PauseAfterMetrics(Scripted):
+        async def complete(self, messages, tools):
+            if messages[-1]["role"] == "tool":
+                waiting_for_final_reply.set()
+                await asyncio.Future()
+            return await super().complete(messages, tools)
+
+    path = str(tmp_path / "tasks.sqlite")
+    task_id = "metrics-task"
+    request = TaskRequest(text="Measure CPU and RAM.", required_tools=["system_metrics"])
+    settings = Settings(max_turns=2, max_calls=1)
+    first_registry = ToolRegistry()
+    async with AsyncSqliteSaver.from_conn_string(path) as saver:
+        agent = TaskAgent(PauseAfterMetrics([call("system_metrics")]), first_registry, settings, saver)
+        runner = asyncio.create_task(agent.run(request, demo_grant(), task_id=task_id))
+        try:
+            await asyncio.wait_for(waiting_for_final_reply.wait(), timeout=5)
+        finally:
+            runner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await runner
+
+    adapter = Scripted([ModelReply(content="Done")])
+    resumed_registry = ToolRegistry()
+    events = []
+    async with AsyncSqliteSaver.from_conn_string(path) as saver:
+        agent = TaskAgent(adapter, resumed_registry, settings, saver)
+        result = await agent.run(request, demo_grant(), task_id=task_id, on_event=events.append)
+        saved_result = await agent.run(request, demo_grant(), task_id=task_id)
+
+    assert result.task_id == task_id
+    assert result.status == "succeeded"
+    assert result.model_turns == 2
+    assert result.tool_attempts == 1
+    assert [observation.tool for observation in result.observations] == ["system_metrics"]
+    assert first_registry.executed == ["system_metrics"]
+    assert resumed_registry.executed == []
+    assert len(adapter.messages) == 1
+    assert adapter.messages[0][-1]["tool_call_id"] == "1"
+    assert events == result.events
+    assert saved_result == result
 
 
 @pytest.mark.parametrize("name,args", [
